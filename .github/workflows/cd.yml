@@ -45,26 +45,6 @@ jobs:
           MONGODB_TEST_URI: mongodb://127.0.0.1:27017/smartserve_test
         run: npm test
 
-  deploy-frontend:
-    name: Deploy Frontend to Vercel
-    needs: verify-backend
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Deploy to Vercel
-        env:
-          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-        run: |
-          if [ -z "$VERCEL_TOKEN" ]; then
-            echo "VERCEL_TOKEN secret not configured. Skipping deployment."
-            exit 1
-          fi
-          npx vercel --prod --yes --token="$VERCEL_TOKEN" --cwd client
-
   deploy-backend:
     name: Trigger Backend Deploy on Render
     needs: verify-backend
