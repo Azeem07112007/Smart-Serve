@@ -5,6 +5,7 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
+  workflow_call:
 
 jobs:
   frontend:
@@ -39,6 +40,16 @@ jobs:
   backend:
     name: Backend Lint & Test
     runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --eval 'db.adminCommand(\"ping\")'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     defaults:
       run:
         working-directory: server
@@ -63,4 +74,5 @@ jobs:
         env:
           NODE_ENV: test
           JWT_SECRET: ci-test-jwt-secret-key-at-least-32-chars
+          MONGODB_TEST_URI: mongodb://127.0.0.1:27017/smartserve_test
         run: npm test

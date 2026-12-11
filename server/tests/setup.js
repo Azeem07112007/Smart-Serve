@@ -30,6 +30,11 @@ function findLocalMongodBinary() {
 }
 
 beforeAll(async () => {
+  if (process.env.MONGODB_TEST_URI) {
+    await mongoose.connect(process.env.MONGODB_TEST_URI);
+    return;
+  }
+
   const systemBinary = findLocalMongodBinary();
   mongoServer = await MongoMemoryServer.create(
     systemBinary ? { binary: { systemBinary } } : undefined
