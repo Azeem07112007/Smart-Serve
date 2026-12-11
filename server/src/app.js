@@ -24,7 +24,9 @@ app.use(helmet());
 app.use(
   cors({
     origin(origin, callback) {
-      if (!origin || allowedOrigins.includes(origin.replace(/\/$/, ''))) {
+      if (!origin) return callback(null, true);
+      const cleanOrigin = origin.replace(/\/$/, '');
+      if (allowedOrigins.includes(cleanOrigin) || /^https:\/\/[\w-]+\.vercel\.app$/.test(cleanOrigin)) {
         return callback(null, true);
       }
       return callback(new Error('Not allowed by CORS'));
