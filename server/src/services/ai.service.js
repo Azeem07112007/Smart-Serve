@@ -3,8 +3,6 @@ import { z } from 'zod';
 import env from '../config/env.js';
 import Service from '../models/Service.js';
 import AIRecommendation from '../models/AIRecommendation.js';
-import ApiError from '../utils/ApiError.js';
-import { queryPineconeChunks } from './pinecone.service.js';
 
 const AI_TIMEOUT_MS = 10000;
 const EMBEDDING_MODEL = 'gemini-embedding-001';
@@ -25,106 +23,139 @@ export const aiResponseSchema = z.object({
 });
 
 /**
- * Generates a vector embedding for a text string using Gemini's embedding model,
- * sized to match env.pineconeDimension (default 1024).
+ * Generates a vector embedding for a text string using Gemini's embedding model.
+ * Returns null if GEMINI_API_KEY is missing or the embedding call fails.
  */
 export async function generateEmbedding(text) {
-  if (!env.geminiApiKey) {
-    throw new Error('GEMINI_API_KEY is not configured.');
-  }
-  if (!text?.trim()) {
-    throw new Error('Cannot generate embedding for empty text.');
+  if (!env.geminiApiKey || !text?.trim()) {
+    return null;
   }
 
   const ai = new GoogleGenAI({ apiKey: env.geminiApiKey });
 
-  const callOnce = async () => {
-    let timeoutId;
-    const timeoutPromise = new Promise((_, reject) => {
-      timeoutId = setTimeout(() => reject(new Error('Embedding request timed out.')), AI_TIMEOUT_MS);
-    });
-
-    try {
-      const response = await Promise.race([
-        ai.models.embedContent({
-          model: EMBEDDING_MODEL,
-          contents: text.trim(),
-          config: {
-            outputDimensionality: env.pineconeDimension || 1024,
-          },
-        }),
-        timeoutPromise,
-      ]);
-      const values = response?.embeddings?.[0]?.values || response?.embedding?.values;
-      if (!Array.isArray(values) || values.length === 0) {
-        throw new Error('Gemini returned an empty embedding vector.');
-      }
-      return values;
-    } finally {
-      clearTimeout(timeoutId);
-    }
-  };
+  let timeoutId;
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error('Embedding request timed out.')), AI_TIMEOUT_MS);
+  });
 
   try {
-    return await callOnce();
+    const response = await Promise.race([
+      ai.models.embedContent({
+        model: EMBEDDING_MODEL,
+        contents: text.trim(),
+        config: {
+          outputDimensionality: 1024,
+        },
+      }),
+      timeoutPromise,
+    ]);
+    const values = response?.embeddings?.[0]?.values || response?.embedding?.values;
+    return Array.isArray(values) && values.length > 0 ? values : null;
   } catch {
-    // Retry once on transient network hiccup
-    return await callOnce();
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+export function buildServiceEmbeddingText(service) {
+  return `${service.name}. Category: ${service.category}. ${service.description}`;
+}
+
+export function cosineSimilarity(vecA, vecB) {
+  if (!Array.isArray(vecA) || !Array.isArray(vecB) || vecA.length === 0 || vecA.length !== vecB.length) {
+    return 0;
+  }
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < vecA.length; i += 1) {
+    dot += vecA[i] * vecB[i];
+    normA += vecA[i] * vecA[i];
+    normB += vecB[i] * vecB[i];
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom === 0 ? 0 : dot / denom;
+}
+
+/**
+ * Ensures all available services have a stored vector embedding in MongoDB.
+ */
+export async function ensureServiceEmbeddings(embedder = generateEmbedding) {
+  const missing = await Service.find({
+    isAvailable: true,
+    $or: [{ embedding: { $exists: false } }, { embedding: { $size: 0 } }],
+  }).select('+embedding');
+
+  for (const svc of missing) {
+    const vec = await embedder(buildServiceEmbeddingText(svc));
+    if (vec) {
+      svc.embedding = vec;
+      await svc.save();
+    }
   }
 }
 
 /**
- * Pinecone-only Chunked RAG Retrieval Step:
- * Queries Pinecone for matching service chunks and hydrates the corresponding
- * active MongoDB Service records. Fails loudly if Pinecone is unavailable.
+ * Advanced Hybrid RAG Retrieval Step:
+ * Combines dense vector cosine similarity (75%) with lexical keyword overlap (25%)
+ * to rank and retrieve the top-K most relevant services from MongoDB.
+ * Falls back to keyword-only matching if embeddings are unavailable.
  */
 export async function retrieveRelevantServices(
   query,
-  { topK = 5, embedder = generateEmbedding, pineconeQuerier = queryPineconeChunks } = {}
+  { topK = 5, embedder = generateEmbedding } = {}
 ) {
-  let rankedChunks;
-  try {
-    rankedChunks = await pineconeQuerier(query, {
-      topK: Math.max(topK * 2, 8),
-      embedder,
-    });
-  } catch (err) {
-    throw new ApiError(
-      503,
-      `Pinecone vector retrieval unavailable: ${err.message || 'Unknown error'}`
-    );
-  }
+  const tokens = query
+    .toLowerCase()
+    .split(/\W+/)
+    .filter((t) => t.length > 2);
 
-  if (!rankedChunks || rankedChunks.length === 0) {
-    return {
-      retrievalMethod: 'pinecone-chunk-rag',
-      candidates: [],
-    };
-  }
+  const computeKeywordScore = (svc) => {
+    if (tokens.length === 0) return 0;
+    const hay = `${svc.name} ${svc.category} ${svc.description}`.toLowerCase();
+    const hits = tokens.reduce((acc, tok) => acc + (hay.includes(tok) ? 1 : 0), 0);
+    return hits / tokens.length;
+  };
 
-  const serviceIds = rankedChunks.slice(0, topK).map((c) => c.serviceId);
-  const dbServices = await Service.find({
-    _id: { $in: serviceIds },
-    isAvailable: true,
-  }).lean();
+  const queryVec = await embedder(query);
+  if (queryVec) {
+    await ensureServiceEmbeddings(embedder);
+    const services = await Service.find({ isAvailable: true }).select('+embedding').lean();
 
-  const dbMap = new Map(dbServices.map((s) => [s._id.toString(), s]));
-  const candidates = [];
+    const scored = services
+      .map((svc) => {
+        const vectorScore = cosineSimilarity(queryVec, svc.embedding);
+        const keywordScore = computeKeywordScore(svc);
+        const hybridScore = vectorScore * 0.75 + keywordScore * 0.25;
+        return {
+          service: svc,
+          vectorScore,
+          hybridScore,
+        };
+      })
+      .sort((a, b) => b.hybridScore - a.hybridScore);
 
-  for (const chunkMatch of rankedChunks) {
-    const svc = dbMap.get(chunkMatch.serviceId);
-    if (svc && candidates.length < topK) {
-      candidates.push({
-        ...svc,
-        similarityScore: Number((chunkMatch.score || 0).toFixed(4)),
-        matchedChunk: chunkMatch.matchedChunk || svc.description,
-      });
+    const hasEmbeddings = scored.some((item) => item.vectorScore > 0);
+    if (hasEmbeddings) {
+      return {
+        retrievalMethod: 'advanced-hybrid-rag',
+        candidates: scored.slice(0, topK).map((item) => ({
+          ...item.service,
+          similarityScore: Number(item.hybridScore.toFixed(4)),
+        })),
+      };
     }
   }
 
+  const allServices = await Service.find({ isAvailable: true }).lean();
+  const keywordScored = allServices
+    .map((svc) => ({ service: svc, score: computeKeywordScore(svc) }))
+    .sort((a, b) => b.score - a.score);
+
   return {
-    retrievalMethod: 'pinecone-chunk-rag',
-    candidates,
+    retrievalMethod: 'keyword-fallback',
+    candidates: keywordScored.slice(0, topK).map((item) => item.service),
   };
 }
 
@@ -170,7 +201,7 @@ function buildPrompt(description, services) {
     serviceId: s._id.toString(),
     name: s.name,
     category: s.category,
-    matchedChunk: s.matchedChunk || s.description,
+    description: s.description,
     price: s.price,
   }));
 
@@ -185,7 +216,7 @@ function buildPrompt(description, services) {
     '- "medium": degraded performance or standard repair needed soon.',
     '- "low": routine maintenance, inspection, minor cosmetic issue.',
     '',
-    'Retrieved candidate service chunks from Pinecone (ONLY recommend serviceId values from this exact list):',
+    'Retrieved candidate services from database (ONLY recommend serviceId values from this exact list):',
     JSON.stringify(catalog),
     '',
     '<customer_request>',
@@ -209,45 +240,19 @@ function buildPrompt(description, services) {
 }
 
 /**
- * Pinecone Chunked RAG Pipeline:
- * 1. Retrieves top-K relevant services from Pinecone chunks.
+ * Advanced Hybrid RAG Pipeline:
+ * 1. Retrieves top-K relevant services using vector embeddings + keyword boost.
  * 2. Generates structured classification & grounded recommendations via Gemini.
  * 3. Validates every recommended serviceId against actual MongoDB records.
  */
 export async function analyzeCustomerRequest(
   description,
-  {
-    modelCaller = callGeminiModel,
-    embedder = generateEmbedding,
-    pineconeQuerier = queryPineconeChunks,
-    topK = 5,
-    strictPinecone = false,
-  } = {}
+  { modelCaller = callGeminiModel, embedder = generateEmbedding, topK = 5 } = {}
 ) {
-  let retrieval;
-  try {
-    retrieval = await retrieveRelevantServices(description, {
-      topK,
-      embedder,
-      pineconeQuerier,
-    });
-  } catch (err) {
-    if (strictPinecone) {
-      throw err;
-    }
-    return {
-      aiAvailable: false,
-      rawStatus: 'fallback',
-      retrievalMethod: 'pinecone-unavailable',
-      category: 'General',
-      priority: 'medium',
-      summary: 'Pinecone AI search is currently unavailable. Please browse services manually.',
-      suggestedServices: [],
-      warning: err.message || 'Pinecone unavailable.',
-    };
-  }
-
-  const { retrievalMethod, candidates } = retrieval;
+  const { retrievalMethod, candidates } = await retrieveRelevantServices(description, {
+    topK,
+    embedder,
+  });
 
   if (candidates.length === 0) {
     return {
@@ -256,9 +261,9 @@ export async function analyzeCustomerRequest(
       retrievalMethod,
       category: 'General',
       priority: 'medium',
-      summary: 'No matching services found in Pinecone index. Try reindexing or browsing manually.',
+      summary: 'No active services are currently available for AI matching.',
       suggestedServices: [],
-      warning: 'No matching service chunks found in Pinecone.',
+      warning: 'No active services found in catalog. You can check back later.',
     };
   }
 
@@ -285,7 +290,6 @@ export async function analyzeCustomerRequest(
           price: dbService.price,
           durationMinutes: dbService.durationMinutes,
           similarityScore: dbService.similarityScore ?? null,
-          matchedChunk: dbService.matchedChunk || null,
           reason: item.reason,
         });
       }
@@ -307,7 +311,7 @@ export async function analyzeCustomerRequest(
       retrievalMethod,
       category: 'General',
       priority: 'medium',
-      summary: 'AI classification is currently unavailable. Showing closest Pinecone matches.',
+      summary: 'AI classification is currently unavailable. Showing closest catalog matches.',
       suggestedServices: [],
       retrievedServices: candidates.map((s) => ({
         serviceId: s._id.toString(),

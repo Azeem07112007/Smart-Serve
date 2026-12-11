@@ -52,14 +52,3 @@ export async function deleteService(req, res, next) {
     next(err);
   }
 }
-
-export async function reindexServices(_req, res, next) {
-  try {
-    const result = await serviceService.reindexAllServicesToPinecone();
-    res
-      .status(200)
-      .json(new ApiResponse(200, result, 'All active services indexed into Pinecone.'));
-  } catch (err) {
-    next(err);
-  }
-}

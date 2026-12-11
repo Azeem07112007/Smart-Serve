@@ -2,16 +2,7 @@ import Service from '../models/Service.js';
 import Booking, { ACTIVE_BOOKING_STATUSES } from '../models/Booking.js';
 import ApiError from '../utils/ApiError.js';
 import env from '../config/env.js';
-import { generateEmbedding } from './ai.service.js';
-import {
-  upsertServiceToPinecone,
-  deleteServiceFromPinecone,
-} from './pinecone.service.js';
-
-function isPineconeConfigured() {
-  if (env.nodeEnv === 'test') return false;
-  return Boolean(env.pineconeApiKey && env.pineconeIndex && env.geminiApiKey);
-}
+import { buildServiceEmbeddingText, generateEmbedding } from './ai.service.js';
 
 export async function listServices({ search, category, includeUnavailable = false } = {}) {
   const filter = {};
@@ -41,13 +32,13 @@ export async function getServiceById(id) {
 }
 
 export async function createService(data) {
-  const service = await Service.create(data);
+  const embedding =
+    env.nodeEnv !== 'test' ? await generateEmbedding(buildServiceEmbeddingText(data)) : null;
 
-  if (isPineconeConfigured() && service.isAvailable) {
-    await upsertServiceToPinecone(service, { embedder: generateEmbedding });
-  }
-
-  return service;
+  return Service.create({
+    ...data,
+    ...(embedding ? { embedding } : {}),
+  });
 }
 
 export async function updateService(id, updates) {
@@ -59,11 +50,14 @@ export async function updateService(id, updates) {
     throw new ApiError(404, 'Service not found.');
   }
 
-  if (isPineconeConfigured()) {
-    if (service.isAvailable) {
-      await upsertServiceToPinecone(service, { embedder: generateEmbedding });
-    } else {
-      await deleteServiceFromPinecone(service._id);
+  if (
+    env.nodeEnv !== 'test' &&
+    (updates.name !== undefined || updates.description !== undefined || updates.category !== undefined)
+  ) {
+    const embedding = await generateEmbedding(buildServiceEmbeddingText(service));
+    if (embedding) {
+      service.embedding = embedding;
+      await service.save();
     }
   }
 
@@ -84,9 +78,6 @@ export async function deleteOrDeactivateService(id) {
   if (activeBookings > 0) {
     service.isAvailable = false;
     await service.save();
-    if (isPineconeConfigured()) {
-      await deleteServiceFromPinecone(service._id);
-    }
     return {
       service,
       action: 'deactivated',
@@ -95,28 +86,10 @@ export async function deleteOrDeactivateService(id) {
   }
 
   await Service.findByIdAndDelete(id);
-  if (isPineconeConfigured()) {
-    await deleteServiceFromPinecone(service._id);
-  }
   return {
     service,
     action: 'deleted',
     message: 'Service deleted successfully.',
-  };
-}
-
-export async function reindexAllServicesToPinecone() {
-  const services = await Service.find({ isAvailable: true });
-  let totalChunks = 0;
-
-  for (const svc of services) {
-    const res = await upsertServiceToPinecone(svc, { embedder: generateEmbedding });
-    totalChunks += res.upserted;
-  }
-
-  return {
-    servicesIndexed: services.length,
-    chunksUpserted: totalChunks,
   };
 }
 

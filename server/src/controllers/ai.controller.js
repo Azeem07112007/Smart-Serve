@@ -81,14 +81,14 @@ export async function recommendServices(req, res, next) {
 export async function ragSearchServices(req, res, next) {
   try {
     const { description } = req.body;
-    const analysis = await analyzeCustomerRequest(description, { strictPinecone: true });
+    const analysis = await analyzeCustomerRequest(description);
     res.status(200).json(
       new ApiResponse(
         200,
         analysis,
         analysis.aiAvailable
-          ? 'Pinecone RAG search completed successfully'
-          : 'AI unavailable; showing Pinecone chunk matches'
+          ? 'RAG search completed successfully'
+          : 'AI unavailable; showing keyword-matched services'
       )
     );
   } catch (err) {

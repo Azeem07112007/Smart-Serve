@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Plus, Pencil, Trash2, Database } from 'lucide-react';
+import { Plus, Pencil, Trash2 } from 'lucide-react';
 import api from '../services/api.js';
 import { useToast } from '../context/ToastContext.jsx';
 import LoadingSpinner from '../components/LoadingSpinner.jsx';
@@ -22,7 +22,6 @@ export default function AdminServicesPage() {
   const [editingId, setEditingId] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [submitting, setSubmitting] = useState(false);
-  const [reindexing, setReindexing] = useState(false);
 
   const loadServices = useCallback(async () => {
     setLoading(true);
@@ -92,35 +91,11 @@ export default function AdminServicesPage() {
     }
   };
 
-  const handleReindex = async () => {
-    setReindexing(true);
-    try {
-      const res = await api.post('/services/reindex');
-      const { servicesIndexed, chunksUpserted } = res.data.data;
-      showToast(`Indexed ${servicesIndexed} services (${chunksUpserted} chunks) to Pinecone.`);
-    } catch (err) {
-      showToast(err.message || 'Pinecone reindex failed.', 'error');
-    } finally {
-      setReindexing(false);
-    }
-  };
-
   return (
     <div className="space-y-8">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-900">Manage Services</h1>
-          <p className="text-sm text-slate-600">Create, update, or deactivate available services.</p>
-        </div>
-        <button
-          type="button"
-          onClick={handleReindex}
-          disabled={reindexing}
-          className="inline-flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-60"
-        >
-          <Database className="h-4 w-4" />
-          {reindexing ? 'Syncing to Pinecone...' : 'Sync Services to Pinecone'}
-        </button>
+      <div>
+        <h1 className="text-2xl font-bold text-slate-900">Manage Services</h1>
+        <p className="text-sm text-slate-600">Create, update, or deactivate available services.</p>
       </div>
 
       <form

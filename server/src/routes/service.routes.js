@@ -5,7 +5,6 @@ import {
   createService,
   updateService,
   deleteService,
-  reindexServices,
 } from '../controllers/service.controller.js';
 import { authenticate } from '../middleware/auth.middleware.js';
 import { authorize } from '../middleware/role.middleware.js';
@@ -21,7 +20,6 @@ function optionalAuthenticate(req, res, next) {
 }
 
 router.get('/', optionalAuthenticate, getServices);
-router.post('/reindex', authenticate, authorize('admin'), reindexServices);
 router.get('/:id', getService);
 router.post('/', authenticate, authorize('admin'), validateBody(createServiceSchema), createService);
 router.patch('/:id', authenticate, authorize('admin'), validateBody(updateServiceSchema), updateService);

@@ -2,56 +2,18 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import request from 'supertest';
 import app from '../src/app.js';
 import * as aiService from '../src/services/ai.service.js';
-import { chunkText, queryPineconeChunks } from '../src/services/pinecone.service.js';
 import { createCustomerAndToken, createSampleService } from './helpers.js';
 
-describe('Pinecone Chunking & AI Classification API', () => {
+describe('Advanced Hybrid RAG & AI Requests API', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('splits long descriptions into overlapping chunks on word boundaries', () => {
-    const longText =
-      'Complete air conditioner diagnostics including compressor check, refrigerant top-up, ' +
-      'drain line cleaning, thermostat calibration, and indoor coil sanitization for split and window units. ' +
-      'Includes a 30-day workmanship warranty and airflow performance test.';
-
-    const chunks = chunkText(longText, { chunkSize: 120, overlap: 30 });
-    expect(chunks.length).toBeGreaterThan(1);
-    expect(chunks[0].length).toBeLessThanOrEqual(120);
-  });
-
-  it('deduplicates Pinecone chunk matches by serviceId keeping highest score', async () => {
-    const mockIndex = {
-      query: vi.fn().mockResolvedValue({
-        matches: [
-          { score: 0.72, metadata: { serviceId: 'svc-1', chunkText: 'chunk A' } },
-          { score: 0.91, metadata: { serviceId: 'svc-1', chunkText: 'chunk B' } },
-          { score: 0.84, metadata: { serviceId: 'svc-2', chunkText: 'chunk C' } },
-        ],
-      }),
-    };
-    const mockEmbedder = vi.fn().mockResolvedValue([0.1, 0.2, 0.3]);
-
-    const ranked = await queryPineconeChunks('ac repair', {
-      embedder: mockEmbedder,
-      indexClient: mockIndex,
-    });
-
-    expect(ranked).toHaveLength(2);
-    expect(ranked[0]).toEqual({ serviceId: 'svc-1', score: 0.91, matchedChunk: 'chunk B' });
-    expect(ranked[1]).toEqual({ serviceId: 'svc-2', score: 0.84, matchedChunk: 'chunk C' });
-  });
-
-  it('validates LLM JSON and filters out non-existent serviceIds from Pinecone results', async () => {
+  it('validates LLM JSON and filters out non-existent serviceIds', async () => {
     const acService = await createSampleService({
       name: 'AC Repair',
       category: 'Home Appliance Repair',
     });
-
-    const mockPineconeQuerier = vi.fn().mockResolvedValue([
-      { serviceId: acService._id.toString(), score: 0.93, matchedChunk: 'AC cooling repair' },
-    ]);
 
     const mockCaller = vi.fn().mockResolvedValue(
       JSON.stringify({
@@ -75,25 +37,63 @@ describe('Pinecone Chunking & AI Classification API', () => {
 
     const result = await aiService.analyzeCustomerRequest(
       'I need someone to repair my air conditioner because it is not cooling properly.',
-      { modelCaller: mockCaller, pineconeQuerier: mockPineconeQuerier }
+      { modelCaller: mockCaller, embedder: vi.fn().mockResolvedValue(null) }
     );
 
     expect(result.aiAvailable).toBe(true);
-    expect(result.retrievalMethod).toBe('pinecone-chunk-rag');
+    expect(result.category).toBe('Home Appliance Repair');
+    expect(result.priority).toBe('medium');
     expect(result.suggestedServices).toHaveLength(1);
     expect(result.suggestedServices[0].serviceId).toBe(acService._id.toString());
+    expect(result.suggestedServices[0].serviceName).toBe('AC Repair');
   });
 
-  it('fails loudly with 503 on strict Pinecone search when Pinecone is unavailable', async () => {
-    await expect(
-      aiService.analyzeCustomerRequest('My air conditioner is not cooling.', {
-        strictPinecone: true,
-        pineconeQuerier: vi.fn().mockRejectedValue(new Error('Pinecone down')),
-      })
-    ).rejects.toThrow(/Pinecone vector retrieval unavailable/i);
+  it('uses Advanced Hybrid RAG cosine similarity + keyword boost to rank services', async () => {
+    const acService = await createSampleService({
+      name: 'AC Repair',
+      category: 'Home Appliance Repair',
+      description: 'Cooling and refrigerant repair.',
+    });
+    await createSampleService({
+      name: 'Pipe Leak Fix',
+      category: 'Plumbing',
+      description: 'Fix leaking bathroom pipes.',
+    });
+
+    const mockEmbedder = vi.fn(async (text) => {
+      if (text.includes('AC Repair') || text.toLowerCase().includes('cooling')) {
+        return [1, 0, 0];
+      }
+      return [0, 1, 0];
+    });
+
+    const { retrievalMethod, candidates } = await aiService.retrieveRelevantServices(
+      'My unit is not cooling',
+      { topK: 1, embedder: mockEmbedder }
+    );
+
+    expect(retrievalMethod).toBe('advanced-hybrid-rag');
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]._id.toString()).toBe(acService._id.toString());
   });
 
-  it('still creates a customer request gracefully when Pinecone/AI is unavailable', async () => {
+  it('returns graceful fallback when AI fails or returns invalid JSON', async () => {
+    await createSampleService({ name: 'AC Repair' });
+
+    const failingCaller = vi.fn().mockResolvedValue('not valid json at all');
+
+    const result = await aiService.analyzeCustomerRequest(
+      'My air conditioner is not cooling properly.',
+      { modelCaller: failingCaller, embedder: vi.fn().mockResolvedValue(null) }
+    );
+
+    expect(result.aiAvailable).toBe(false);
+    expect(result.rawStatus).toBe('fallback');
+    expect(result.suggestedServices).toEqual([]);
+    expect(result.warning).toBeTruthy();
+  });
+
+  it('creates a customer request even when AI is unavailable', async () => {
     await createSampleService({ name: 'AC Repair' });
     const { token } = await createCustomerAndToken();
 
