@@ -5,13 +5,49 @@ on:
     branches: [main]
 
 jobs:
-  verify-ci:
-    name: Verify CI Before Deployment
-    uses: ./.github/workflows/ci.yml
+  verify-backend:
+    name: Verify Backend Lint & Tests
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --eval 'db.adminCommand(\"ping\")'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run lint
+        run: npm run lint
+
+      - name: Run backend tests
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ci-test-jwt-secret-key-at-least-32-chars
+          MONGODB_TEST_URI: mongodb://127.0.0.1:27017/smartserve_test
+        run: npm test
 
   deploy-frontend:
     name: Deploy Frontend to Vercel
-    needs: verify-ci
+    needs: verify-backend
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -31,7 +67,7 @@ jobs:
 
   deploy-backend:
     name: Trigger Backend Deploy on Render
-    needs: verify-ci
+    needs: verify-backend
     runs-on: ubuntu-latest
     steps:
       - name: Trigger Render Deploy Hook
